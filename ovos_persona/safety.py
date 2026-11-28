@@ -60,8 +60,11 @@ _BARE_NAME = re.compile(r"[A-Za-z][\w:.-]*\s*")
 # names that begin a tag even when only bare words follow them
 _SPEECH_TAGS = frozenset(("speak", "break", "prosody", "voice", "audio",
                           "emphasis", "phoneme", "say-as", "lang", "mark"))
-# a quoted attribute value, whose brackets must not end the tag around it
-_QUOTED_VALUE = re.compile(r"""(=\s{0,16})("[^"<]*"|'[^'<]*')""")
+# the opening of a tag with its attributes: a ">" in one of their quoted values
+# must not end the tag
+_TAG_WITH_ATTRIBUTES = re.compile(
+    r"<[/!?]?[A-Za-z][\w:.-]*"
+    r"(?:\s+[\w:.-]+(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s<>\"']*))?)+")
 # a tag holding attributes, closed or not: all of it goes, so that no attribute
 # name and no address in it is read out. Nothing may stand between the `<` and
 # the name ("p < alpha level = 0.05" compares), and a bare word after a value
@@ -224,8 +227,8 @@ def _said(match: "re.Match[str]") -> str:
 def _own_strip_markup(text: str) -> str:
     """``strip_markup`` without SkillKit: smaller rules, English words."""
     text = _LONG_BLANK.sub(r"\1", text.translate(_WIDE_BRACKETS))
-    text = _QUOTED_VALUE.sub(
-        lambda m: m.group(1) + m.group(2).replace(">", " "), text)
+    text = _TAG_WITH_ATTRIBUTES.sub(
+        lambda m: "<" + m.group()[1:].replace(">", " "), text)
     for _ in range(MAX_TAG_PASSES):
         # closed tags first, then what is left of one that never closed
         stripped = _ATTRIBUTE_TAG.sub(" ", _BRACKETED.sub(_tag_or_words, text))
@@ -267,7 +270,7 @@ def clean(text: Any, lang: Optional[str] = None) -> str:
     ``lang`` is the language of the reply; a comparison sign is said in it when
     SkillKit 0.41 or later is installed. Returns "" for anything that is not
     text, or when nothing but markup was there. A text with nothing to remove
-    comes back as it was. Never raises.
+    comes back as it was, unless it holds only blanks. Never raises.
     """
     if not isinstance(text, str):
         return ""
@@ -281,9 +284,7 @@ def clean(text: Any, lang: Optional[str] = None) -> str:
         if again == out:
             break
         out = again
-    if out != text and not out.strip():
-        return ""
-    return out
+    return out if out.strip() else ""
 
 
 def one_line(text: Any) -> str:
@@ -296,12 +297,30 @@ def _inspected(text: str) -> str:
     return _fold(_unescape(_fold(text)))
 
 
+def _read_finished(text: str) -> str:
+    """``text`` with the entities that are written to their ``;`` read, so that
+    an unfinished one they spell ("&amp;#6") shows."""
+    for _ in range(MAX_ENTITY_PASSES):
+        read = _REFERENCE.sub(
+            lambda m: html.unescape(_LONG_REFERENCE.sub(
+                " ", _plain_reference(m))), text)
+        if read == text:
+            break
+        text = read
+    return text
+
+
 def _open_length(text: str) -> int:
     """How long the unfinished tag or entity at the end of ``text`` is, or 0."""
     tail = text[-2 * MAX_HELD_CHARS:]
     entity = _OPEN_ENTITY.search(tail)
     if entity:
         return len(tail) - entity.start()
+    # "&amp;#" shows "&#" once read; a lone "&" there is a finished "&amp;"
+    shown = _read_finished(tail)
+    entity = _OPEN_ENTITY.search(shown)
+    if entity and len(entity.group()) > 1:
+        return len(shown) - entity.start()
     seen = _inspected(tail)
     start = seen.rfind("<")
     if start >= 0 and _OPEN_TAG.match(seen, start):
@@ -310,22 +329,31 @@ def _open_length(text: str) -> int:
 
 
 def _continues_entity(tail: str, piece: str) -> bool:
-    """Whether ``piece`` goes on with the entity that ``tail`` ends inside."""
-    entity = _OPEN_ENTITY.search(tail)
-    if not entity:
-        return False
-    started = tail[entity.start():]
-    if started.startswith("&#"):
-        return piece[0] in "0123456789abcdefABCDEFxX"
-    return _OPEN_ENTITY.match(started + piece) is not None
+    """Whether ``piece`` goes on with the entity that ``tail`` ends inside,
+    written there or shown by reading it."""
+    shown = _read_finished(tail)
+    if len(shown) > 1 and shown.endswith("&"):
+        shown = ""  # the "&" of a finished "&amp;": the next word stays apart
+    for seen in (tail, shown):
+        if _ENTITY_START.search(seen) and _ENTITY_END.match(piece):
+            return True
+        entity = _OPEN_ENTITY.search(seen)
+        if not entity:
+            continue
+        started = seen[entity.start():]
+        if started.startswith("&#"):
+            if piece[0] in "0123456789abcdefABCDEFxX":
+                return True
+        elif _OPEN_ENTITY.match(started + piece):
+            return True
+    return False
 
 
 def _join(held: str, piece: str) -> str:
     if not held:
         return piece
-    tail = held[-16:]
+    tail = held[-48:]  # an entity may itself be spelled with entities
     if (held[-1].isspace() or piece[0].isspace()
-            or (_ENTITY_START.search(tail) and _ENTITY_END.match(piece))
             or _continues_entity(tail, piece)
             or _inspected(tail).endswith(("<", "</"))):
         return held + piece
@@ -350,10 +378,15 @@ def clean_stream(pieces: Iterable[Any],
         total += len(out)
         return out
 
+    blanks = ""  # pieces of blanks only: they go in front of the next words
     for piece in pieces:
         if not isinstance(piece, str) or not piece:
             continue
-        held = _join(held, piece)
+        if not held and not piece.strip():
+            blanks = (blanks + piece)[-MAX_HELD_CHARS:]
+            continue
+        held = _join(held or blanks, piece)
+        blanks = ""
         waiting += 1
         if waiting < MAX_HELD_PIECES and 0 < _open_length(held) <= MAX_HELD_CHARS:
             continue

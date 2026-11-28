@@ -423,3 +423,58 @@ def test_a_persona_name_nobody_has_is_words_in_its_dialog(svc, captured):
     for utterance in spoken:
         assert not set("<>[]{}|") & set(utterance), utterance
     assert any("Bob" in utterance for utterance in spoken)
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ('Use filter="age > 18".', 'Use filter="age greater than 18".'),
+    ("Set limit = 'x < 5' first.", "Set limit = 'x less than 5' first."),
+])
+def test_a_comparison_in_a_quoted_value_outside_a_tag_is_said(svc, captured,
+                                                              cleaner, answer,
+                                                              expected):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == expected
+
+
+@pytest.mark.parametrize("answer", [
+    'Sure. <sub alias="a > b">Done.</sub>',
+    "Sure. <video autoplay title='1 > 0' src=\"x\"> Done.",
+])
+def test_a_bracket_in_a_tags_attribute_does_not_end_the_tag(svc, captured,
+                                                            cleaner, answer):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == "Sure. Done."
+
+
+@pytest.mark.parametrize("pieces", [[" \n "], [" ", "\n", "\t "], ["\u200b "]])
+def test_an_answer_of_blanks_only_is_no_answer(svc, captured, cleaner, pieces):
+    persona = _answers(svc, pieces, fallback="Nothing to say.")
+    assert [m.data["utterance"] for m in _spoken(svc, captured)] == ["Nothing to say."]
+    assert _oob(svc, captured) == "Nothing to say."
+    messages = [AgentMessage(MessageRole.USER, "hello")]
+    assert persona.chat(messages, Session("blank")) == "Nothing to say."
+    assert safety.clean("".join(pieces)) == ""
+
+
+def test_blank_pieces_between_words_are_kept(svc, captured, cleaner):
+    _answers(svc, ["Hello", " ", "world.", "\n", "Bye."])
+    assert _oob(svc, captured) == "Hello world.\nBye."
+    assert [m.data["utterance"] for m in _spoken(svc, captured)] == [
+        "Hello", "world.", "Bye."]
+
+
+@pytest.mark.parametrize("pieces, expected", [
+    (["Value: &amp;#", "65;"], ["Value: A"]),
+    (["Value: &amp;#", "6", "5;"], ["Value: A"]),
+    (["Value: &amp;am", "p;"], ["Value: &"]),
+    (["Value: &amp;amp;#", "65;"], ["Value: A"]),
+    (["Fish &amp;", "chips."], ["Fish &", "chips."]),
+    (["Fish &amp; chips &lt;3", "daily."], None),
+])
+def test_an_entity_shown_by_decoding_is_read_whole(cleaner, pieces, expected):
+    out = list(safety.clean_stream(pieces))
+    if expected is None:
+        assert out[-1] == "daily."  # a finished entity holds nothing back
+        assert len(out) == 2
+    else:
+        assert out == expected
