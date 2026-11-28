@@ -26,6 +26,7 @@ from ovos_spec_tools import closest_lang
 from ovos_workshop.app import OVOSAbstractApplication
 
 from ovos_persona.memory import BasicShortTermMemory as BasicShortTermMemory
+from ovos_persona.safety import UNTRUSTED_META_KEY, clean, clean_stream, one_line
 from ovos_persona.solvers import QuestionSolversService, get_utterance_handler_plugins
 
 DEFAULT_FALLBACK_RESPONSE = (
@@ -103,30 +104,31 @@ class Persona:
         response = self.fallback_response
         if not response:
             return None
-        utterance = str(messages[-1].content).strip() if messages else ""
+        utterance = one_line(clean(str(messages[-1].content))) if messages else ""
         LOG.info(f"Using configured fallback response for persona '{self.name}'")
         return response.replace("{utterance}", utterance)
 
     def chat(self, messages: List[AgentMessage], sess: Session) -> str:
-        answer = self.solvers.chat_completion(
+        answer = clean(self.solvers.chat_completion(
             messages,
             session_id=sess.session_id,
             lang=sess.lang,
             units=sess.system_unit,
-        )
+        ))
         return answer or self._fallback_answer(messages)
 
     def stream(self, messages: List[AgentMessage], sess: Session) -> Iterable[str]:
         answered = False
-        for answer in self.solvers.stream_completion(
+        # what a handler returns is cleaned of markup; the persona's own
+        # configured fallback below is not
+        for answer in clean_stream(self.solvers.stream_completion(
             messages,
             session_id=sess.session_id,
             lang=sess.lang,
             units=sess.system_unit,
-        ):
-            if answer:
-                answered = True
-                yield answer
+        )):
+            answered = True
+            yield answer
         if not answered:
             fallback = self._fallback_answer(messages)
             if fallback:
@@ -747,8 +749,9 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
             if not self._active_sessions[sess.session_id]: # stopped
                 LOG.debug(f"Persona stopped: {persona_id}")
                 return
-            if ans:  # might be None
-                self.speak(ans)
+            ans = one_line(ans)  # might be None
+            if ans:
+                self.speak(ans, meta={UNTRUSTED_META_KEY: True})
                 handled = True
         if not handled:
             self.speak_dialog("persona_error", {"persona": persona_id})
@@ -854,7 +857,12 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
                                          "response": None}))
             return
         sess = SessionManager.get(message)
-        answer = "".join(a for a in self.query(utt, persona_id, sess) if a) or None
+        parts = [a for a in self.query(utt, persona_id, sess) if a]
+        answer = "".join(parts)
+        if len(parts) > 1:
+            # an address cut between two parts only shows once they are joined
+            answer = clean(answer)
+        answer = answer or None
         self.bus.emit(message.reply("ovos.persona.answer",
                                     {"persona_id": persona_id,
                                      "utterance": utt,
