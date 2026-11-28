@@ -100,11 +100,12 @@ class Persona:
             response = DEFAULT_FALLBACK_RESPONSE
         return response.strip() if isinstance(response, str) and response.strip() else None
 
-    def _fallback_answer(self, messages: List[AgentMessage]) -> Optional[str]:
+    def _fallback_answer(self, messages: List[AgentMessage],
+                         lang: Optional[str] = None) -> Optional[str]:
         response = self.fallback_response
         if not response:
             return None
-        utterance = one_line(clean(str(messages[-1].content))) if messages else ""
+        utterance = one_line(clean(str(messages[-1].content), lang)) if messages else ""
         LOG.info(f"Using configured fallback response for persona '{self.name}'")
         return response.replace("{utterance}", utterance)
 
@@ -114,8 +115,8 @@ class Persona:
             session_id=sess.session_id,
             lang=sess.lang,
             units=sess.system_unit,
-        ))
-        return answer or self._fallback_answer(messages)
+        ), sess.lang)
+        return answer or self._fallback_answer(messages, sess.lang)
 
     def stream(self, messages: List[AgentMessage], sess: Session) -> Iterable[str]:
         answered = False
@@ -126,11 +127,11 @@ class Persona:
             session_id=sess.session_id,
             lang=sess.lang,
             units=sess.system_unit,
-        )):
+        ), sess.lang):
             answered = True
             yield answer
         if not answered:
-            fallback = self._fallback_answer(messages)
+            fallback = self._fallback_answer(messages, sess.lang)
             if fallback:
                 yield fallback
 
@@ -692,6 +693,13 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
                 session_id=sess.session_id
             )
 
+    def _dialog_value(self, value) -> str:
+        """A name from a session or a message, fit to put into a dialog: words
+        only, and without the characters a dialog line expands (``(a|b)``,
+        ``[x]``) or fills (``{x}``)."""
+        words = one_line(clean(str(value), self.lang))
+        return one_line("".join(" " if c in "()[]{}|" else c for c in words))
+
     def handle_persona_check(self, message: Optional[Message] = None):
         """
         Announces the currently active persona for the message's session.
@@ -706,7 +714,8 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
         """
         active_persona = self.get_active_persona(message, include_default=False)
         if active_persona:
-            self.speak_dialog("active_persona", {"persona": active_persona})
+            self.speak_dialog("active_persona",
+                              {"persona": self._dialog_value(active_persona)})
         else:
             self.speak_dialog("no_active_persona")
 
@@ -736,7 +745,8 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
 
         persona_id = self.get_active_persona(message, include_default=True)
         if persona_id not in self.personas:
-            self.speak_dialog("unknown_persona", {"persona": persona_id})
+            self.speak_dialog("unknown_persona",
+                              {"persona": self._dialog_value(persona_id)})
             self.handle_persona_list()
             return
 
@@ -774,7 +784,8 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
         persona = message.data["persona"]
         persona = self.match_persona(persona) or persona
         if persona not in self.personas:
-            self.speak_dialog("unknown_persona", {"persona": persona})
+            self.speak_dialog("unknown_persona",
+                              {"persona": self._dialog_value(persona)})
         else:
             LOG.info(f"Persona enabled: {persona}")
             # session-resident state (OVOS-PERSONA-1 §3); the match phase already
@@ -805,7 +816,8 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
             return
         sess = SessionManager.get(message)
         LOG.info(f"Releasing Persona: {active_persona}  for session: {sess.session_id}")
-        self.speak_dialog("release_persona", {"persona": active_persona})
+        self.speak_dialog("release_persona",
+                          {"persona": self._dialog_value(active_persona)})
         # clear session-resident state (OVOS-PERSONA-1 §6); the match phase already
         # cleared this via updated_session, mirror it here and drop the legacy cache
         sess.persona_id = None
@@ -860,8 +872,9 @@ class PersonaService(ConfidenceMatcherPipeline, OVOSAbstractApplication):
         parts = [a for a in self.query(utt, persona_id, sess) if a]
         answer = "".join(parts)
         if len(parts) > 1:
-            # an address cut between two parts only shows once they are joined
-            answer = clean(answer)
+            # an address cut between two parts only shows once they are joined;
+            # each part is clean already, so nothing else changes
+            answer = clean(answer, sess.lang)
         answer = answer or None
         self.bus.emit(message.reply("ovos.persona.answer",
                                     {"persona_id": persona_id,

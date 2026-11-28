@@ -16,7 +16,7 @@ from ovos_bus_client.session import Session
 from ovos_plugin_manager.templates.agents import AgentMessage, ChatEngine, MessageRole
 from ovos_utils.fakebus import FakeBus
 
-from ovos_persona import PersonaService
+from ovos_persona import PersonaService, safety
 
 LIMIT = 65536
 SPEAK_TYPES = ("speak", "ovos.utterance.speak")
@@ -241,7 +241,7 @@ def test_benign_pieces_stay_separate(svc, captured):
     pieces = ["I like R&D", "and 2 < 3.", "The end."]
     _answers(svc, pieces)
     said = " ".join(m.data["utterance"] for m in _spoken(svc, captured))
-    assert said == "I like R&D and 2 3. The end."
+    assert said == "I like R&D and 2 less than 3. The end."
 
 
 def test_a_multi_line_answer_keeps_its_lines_out_of_band(svc, captured):
@@ -268,3 +268,158 @@ def test_the_question_repeated_by_the_fallback_is_words(svc, captured):
     said = _spoken(svc, captured, utterance=HOSTILE["audio"])[0].data["utterance"]
     _assert_words_only(said)
     assert said == "You asked: Sure. Done."
+
+
+# -- comparisons, ordinary writing, hostile entities ---------------------------
+
+@pytest.fixture(params=["skillkit", "own"])
+def cleaner(request, monkeypatch):
+    """Both ways of taking markup out: SkillKit 0.41's, and the persona's own."""
+    if request.param == "own":
+        monkeypatch.setattr(safety, "_kit_strip_markup", None)
+    elif safety._kit_strip_markup is None:
+        pytest.skip("SkillKit 0.41 or later is not installed")
+    return request.param
+
+
+def _said(svc, captured):
+    return " ".join(m.data["utterance"] for m in _spoken(svc, captured))
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("Cook it until it is > 74 C and keep leftovers < 4 C.",
+     "Cook it until it is greater than 74 C and keep leftovers less than 4 C."),
+    ("It is significant when p < alpha level = 0.05, so we reject it. Then go on.",
+     "It is significant when p less than alpha level = 0.05, so we reject it. "
+     "Then go on."),
+    ("Keep x >= 5, y<=3 and check that a < b.",
+     "Keep x greater than or equal to 5, y less than or equal to 3 and check "
+     "that a less than b."),
+])
+def test_a_comparison_is_said_not_dropped(svc, captured, cleaner, answer, expected):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == expected
+    assert " ".join(_oob(svc, captured).split()) == expected
+
+
+def test_signs_that_join_names_do_not_take_words_with_them(svc, captured, cleaner):
+    _answers(svc, ["Compare a<b with c>d."])
+    said = _said(svc, captured)
+    _assert_words_only(said)
+    assert "with c" in said and said.endswith("d.")
+
+
+def test_an_arrow_is_not_a_comparison(svc, captured, cleaner):
+    _answers(svc, ["Open Settings -> Network => Wi-Fi."])
+    assert "than" not in _said(svc, captured)
+
+
+def test_words_after_an_unfinished_tag_are_kept(svc, captured, cleaner):
+    _answers(svc, ["Sure. <audio src=x and the rest of the answer stays."])
+    assert _said(svc, captured) == "Sure. and the rest of the answer stays."
+
+
+def test_a_comparison_is_said_in_the_replys_language(svc, captured):
+    if safety._kit_strip_markup is None:
+        pytest.skip("SkillKit 0.41 or later is not installed")
+    persona = _answers(svc, ["Jamais > 60 degr\u00e9s."])
+    messages = [AgentMessage(MessageRole.USER, "bonjour")]
+    said = " ".join(persona.stream(messages, Session("fr", lang="fr-FR")))
+    assert " ".join(said.split()) == "Jamais sup\u00e9rieur \u00e0 60 degr\u00e9s."
+    assert "sup\u00e9rieur" in persona.chat(messages, Session("fr", lang="fr-FR"))
+
+
+HUGE = "&#" + "1" * 4301 + ";"
+
+
+@pytest.mark.parametrize("pieces", [
+    ["Hello.", "See " + HUGE + " now.", "Bye."],
+    ["Hello.", "See &", "#" + "1" * 4301 + "; now.", "Bye."],
+    ["Hello.", "See \uff06#" + "1" * 4301 + "; now.", "Bye."],
+])
+def test_a_numeric_entity_of_thousands_of_digits_costs_nothing(svc, captured,
+                                                               cleaner, pieces):
+    persona = _answers(svc, pieces)
+    said = _said(svc, captured)
+    assert said.startswith("Hello. See") and said.endswith("Bye.")
+    assert "Bye." in _oob(svc, captured)
+    assert persona.chat([AgentMessage(MessageRole.USER, "x")], Session("c"))
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("Die Zusammen\u00adarbeit ist gut.", "Die Zusammenarbeit ist gut."),
+    ("\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35\u200b\u0e04\u0e23\u0e31\u0e1a", None),
+    ("\u0641\u0627\u06cc\u0644 PDF\u200c\u0647\u0627 \u0648 \u06f1\u06f0\u200c\u062a\u0627", None),
+])
+def test_ordinary_writing_is_not_split(svc, captured, cleaner, answer, expected):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == (expected or answer)
+
+
+def test_nothing_is_folded_beside_markup_or_an_address(svc, captured, cleaner):
+    thai = "\u0e19\u0e49\u0e33"
+    wide = "\u4f60\u597d\uff0c\u7136\u540e\uff01"
+    _answers(svc, [f"{thai} <b>x</b> https://example.com {wide} 3 m\u00b2 \u00bd"])
+    said = _said(svc, captured)
+    assert thai in said and wide in said and "m\u00b2 \u00bd" in said
+
+
+@pytest.mark.parametrize("pieces", [
+    ["See [[sa\u026al\u0259nt]] now."],
+    ["See [", "[sa\u026al\u0259nt]", "] now."],
+    ["See &#91;&#91;x&#93;&#93; now."],
+])
+def test_raw_phonemes_never_reach_the_voice(svc, captured, cleaner, pieces):
+    _answers(svc, pieces)
+    for message in _spoken(svc, captured):
+        assert "[[" not in message.data["utterance"]
+        assert "]]" not in message.data["utterance"]
+    response = _oob(svc, captured)
+    assert "[[" not in response and "]]" not in response
+
+
+@pytest.mark.parametrize("pieces", [
+    ["Keep &amp;lt;b&amp;gt;", " literal."],
+    ["A.", " Compare a &amp;lt;b and then keep reading.",
+     " This whole sentence matters &amp;gt; here."],
+])
+def test_the_spoken_and_the_out_of_band_answer_agree(svc, captured, cleaner,
+                                                     pieces):
+    _answers(svc, pieces)
+    spoken = _said(svc, captured).split()
+    assert _oob(svc, captured).split() == spoken
+    assert spoken[-1] in ("literal.", "here.")
+
+
+@pytest.mark.parametrize("pieces, expected", [
+    (["Value: &am", "p;"], ["Value: &"]),
+    (["Value: &", "am", "p;"], ["Value: &"]),
+    (["Value: &#", "6", "5;"], ["Value: A"]),
+    (["Fish &", "chips."], ["Fish & chips."]),
+])
+def test_an_entity_cut_between_pieces_is_read_whole(pieces, expected):
+    assert list(safety.clean_stream(pieces)) == expected
+
+
+@pytest.mark.parametrize("text", list(HOSTILE.values()) + BENIGN)
+def test_cleaning_twice_changes_nothing_more(cleaner, text):
+    once = safety.clean(text)
+    assert safety.clean(once) == once
+
+
+def test_a_persona_name_nobody_has_is_words_in_its_dialog(svc, captured):
+    name = '<prosody volume="silent">Bob</prosody> (a|b) [c] {d}'
+    session = Session("untrusted")
+    session.persona_id = name
+    captured.clear()
+    svc.handle_persona_query(Message("persona:query", {"utterance": "hi"},
+                                     {"session": session.serialize()}))
+    svc.handle_persona_check(Message("persona:check", {},
+                                     {"session": session.serialize()}))
+    svc.handle_persona_summon(Message("persona:summon", {"persona": name + " zz"},
+                                      {"session": Session("other").serialize()}))
+    spoken = [m.data["utterance"] for m in captured if m.msg_type in SPEAK_TYPES]
+    assert spoken
+    for utterance in spoken:
+        assert not set("<>[]{}|") & set(utterance), utterance
+    assert any("Bob" in utterance for utterance in spoken)

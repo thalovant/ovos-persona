@@ -4,26 +4,41 @@ Voice clients read markup inside a spoken utterance as SSML, so a reply that
 holds ``<prosody volume="silent">``, a long ``<break/>`` or an ``<audio>``
 address would change how, or whether, the answer is heard. Everything a handler
 returns goes through here before it is spoken or sent on the bus: tags go, no
-angle bracket is left, no address survives, and control and bidirectional
-characters become spaces.
+angle bracket and no ``[[`` is left, no address survives, and control and
+bidirectional characters become spaces. A ``<`` or ``>`` that compares two
+things is said in words.
 
-The steps are those of ``thalovant_skillkit.safety.speakable`` (not a
-dependency of this package), with these differences: a text is NFKC folded only
-when it holds a bracket or an address, line breaks are kept (a caller that
-speaks the text joins the lines), a zero width (non-)joiner that follows a
-non-ASCII letter or symbol stays (Persian, Indic scripts, emoji), and the
-length limit only stops a runaway reply.
+Taking the markup out is the job of ``thalovant_skillkit.safety.strip_markup``
+when SkillKit 0.41 or later is installed (a Thalovant runtime ships it): it
+says a comparison in the words of the reply's language. This package does not
+depend on SkillKit. Without it a smaller rule set here does the same job and
+says comparisons in English, and only the clearest ones: before a number, or
+spaced between two words.
+
+What is not markup is not rewritten: no compatibility folding, line breaks are
+kept (a caller that speaks the text joins the lines), soft hyphens are deleted
+from inside their words, and the zero width characters that ordinary writing
+needs stay. The length limit only stops a runaway reply.
 
 A streamed reply arrives in pieces and a tag can be cut between two of them:
 ``clean_stream`` holds a piece back while a tag or an entity in it is unfinished.
 """
 import html
+import inspect
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator
-from typing import Any
+from typing import Any, Optional
 
 from ovos_utils.log import LOG
+
+try:
+    from thalovant_skillkit.safety import strip_markup as _kit_strip_markup
+except Exception:  # not installed, or from before SkillKit 0.38
+    _kit_strip_markup = None
+if _kit_strip_markup is not None and \
+        "lang" not in inspect.signature(_kit_strip_markup).parameters:
+    _kit_strip_markup = None  # before 0.41: it drops comparison signs
 
 #: ``meta`` key of a spoken message that says the words are somebody else's.
 UNTRUSTED_META_KEY = "thalovant_untrusted"
@@ -31,38 +46,88 @@ UNTRUSTED_META_KEY = "thalovant_untrusted"
 #: Far beyond any answer meant to be heard; also bounds the work a reply costs.
 MAX_ANSWER = 65536
 MAX_TAG_PASSES = 8
+#: Entities are read until nothing changes, and never more often than this.
+MAX_ENTITY_PASSES = 8
+#: The whole cleaning is repeated until it settles, at most this often more.
+MAX_CLEAN_PASSES = 3
 #: How much of an unfinished tag, and how many pieces, a stream holds back.
 MAX_HELD_CHARS = 600
 MAX_HELD_PIECES = 8
 
-# `<` followed by a letter, `/`, `!` or `?` and closed by `>`: a tag, a comment,
-# a declaration.
-_TAG = re.compile(r"<[A-Za-z/!?][^<>]*>")
+# `<`, a letter, `/`, `!`, `?` or `|`, and a `>` before any other `<`
+_BRACKETED = re.compile(r"<[A-Za-z/!?|][^<>]*>")
+_BARE_NAME = re.compile(r"[A-Za-z][\w:.-]*\s*")
+# names that begin a tag even when only bare words follow them
+_SPEECH_TAGS = frozenset(("speak", "break", "prosody", "voice", "audio",
+                          "emphasis", "phoneme", "say-as", "lang", "mark"))
+# a quoted attribute value, whose brackets must not end the tag around it
+_QUOTED_VALUE = re.compile(r"""(=\s{0,16})("[^"<]*"|'[^'<]*')""")
 # a tag holding attributes, closed or not: all of it goes, so that no attribute
-# name and no address in it is read out
+# name and no address in it is read out. Nothing may stand between the `<` and
+# the name ("p < alpha level = 0.05" compares), and a bare word after a value
+# is a word of the sentence.
 _ATTRIBUTE_TAG = re.compile(
-    r"<\s*[/!?]?\s*[A-Za-z][\w:.-]*"
+    r"<[/!?]?[A-Za-z][\w:.-]*"
     r"\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']*)"
-    r"(?:\s+[\w:.-]+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']*))?)*\s*/?>?"
+    r"(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']*))*\s*/?>?"
 )
+# a comparison sign with the blanks around it: not part of an arrow or of a run
+# of signs
+_SIGN = re.compile(r"[ \t]*(?<![<>=!-])([<>]=?)(?![<>=]|-(?!\d))[ \t]*")
+_BEFORE_A_NUMBER = re.compile(r"[ \t]?[-+$€£¥]?[ \t]?\.?\d")
+_COMPARISON_WORDS = {"<": "less than", ">": "greater than",
+                     "<=": "less than or equal to",
+                     ">=": "greater than or equal to"}
+# fullwidth and small brackets, for the rules above
+_WIDE_BRACKETS = str.maketrans("＜＞﹤﹥", "<><>")
+# not brackets, but they become one when decomposed and stripped of accents
+_BRACKET_LIKE = frozenset("≮≯")
+# raw phonemes to phoonnx and eSpeak
+_DOUBLED = re.compile(r"([\[\]])(?=\1)")
+# long runs of blanks make the expressions above slow
+_LONG_BLANK = re.compile(r"(\s{16})\s+")
+
+# an entity, also written with a fullwidth or small ampersand or letters
+_REFERENCE = re.compile(
+    r"[&＆﹠][^\s&＆﹠;；]{1,32}[;；]")
+# a decimal reference too long for any character: `int` refuses a few thousand
+# digits with a ValueError
+_LONG_REFERENCE = re.compile(r"&#[0-9]{9,};?")
+
 # the start of a tag that the next piece of a stream may finish
 _OPEN_TAG = re.compile(
     r"<(?:[!?][^<>]*|/?"
     r"|/?[A-Za-z][\w:.-]*(?:\s*/?|\s+[\w:.-]*"
     r"|(?:\s+[\w:.-]+){0,3}?\s+[\w:.-]+\s*=[^<>]*))\Z"
 )
-# an entity that may turn out to be a bracket, cut at the end of a piece
-_OPEN_ENTITY = re.compile(r"&(?:#[xX]?[0-9A-Fa-f]{0,7}|[lLgG][tT]?)?\Z")
+# names whose entity can make markup, or is common enough to be cut in two
+_ENTITY_NAMES = ("amp", "lt", "gt", "quot", "apos", "nbsp", "AMP", "LT", "GT",
+                 "QUOT")
+_ENTITY_PREFIXES = sorted({name[:length] for name in _ENTITY_NAMES
+                           for length in range(1, len(name) + 1)},
+                          key=len, reverse=True)
+# an entity cut at the end of a piece
+_OPEN_ENTITY = re.compile(
+    r"&(?:#(?:[xX][0-9A-Fa-f]{0,7}|[0-9]{0,7})|%s)?\Z" % "|".join(_ENTITY_PREFIXES))
 # any entity cut in two, whichever character it stands for
 _ENTITY_START = re.compile(r"&[#A-Za-z0-9]{0,8}\Z")
 _ENTITY_END = re.compile(r"[#A-Za-z0-9]{0,8};")
-# long runs of blanks make the expressions above slow
-_LONG_BLANK = re.compile(r"(\s{16})\s+")
-# not brackets, but they become one when decomposed and stripped of accents
-_BRACKET_LIKE = frozenset("\u226e\u226f")
+
 _NOT_SPOKEN = ("Cc", "Cf", "Cs", "Co")
+# invisible characters inside a word: deleted, never a space
+_DELETED = frozenset("\u00ad\u180e\u2060\u2061\u2062\u2063\u2064\ufeff")
 _JOINERS = "\u200c\u200d"
+_ZERO_WIDTH_SPACE = "\u200b"
+# fillers a later reader may drop without a trace
+_FILLERS = frozenset("\u115f\u1160\u2065\u3164\uffa0")
 _ELLIPSIS = "\u2026"
+
+
+def _skeleton(text: str) -> str:
+    """``text`` decomposed, without its marks and invisible format characters."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text)
+                   if unicodedata.category(c)[0] != "M"
+                   and unicodedata.category(c) != "Cf")
 
 
 def _fold(text: str) -> str:
@@ -71,81 +136,164 @@ def _fold(text: str) -> str:
                           for part in text.split(_ELLIPSIS))
 
 
-def _skeleton(text: str) -> str:
-    """``text`` decomposed, without its combining marks."""
-    return "".join(c for c in unicodedata.normalize("NFKD", text)
-                   if unicodedata.category(c)[0] != "M")
+def _plain_reference(match: "re.Match[str]") -> str:
+    found = match.group()
+    return found if found.isascii() else unicodedata.normalize("NFKC", found)
 
 
-def _folded(text: str) -> str:
-    """``text`` folded, its HTML entities read once."""
-    text = _fold(text[:MAX_ANSWER])[:MAX_ANSWER]
-    if "&" in text:
-        text = _fold(html.unescape(text))[:MAX_ANSWER]
-    return text
+def _unescape(text: str) -> str:
+    """``text`` with its HTML entities read until none is left, so that no
+    later reader finds a tag in it by decoding it once more. Never raises."""
+    for _ in range(MAX_ENTITY_PASSES):
+        plain = _REFERENCE.sub(_plain_reference, text)
+        read = html.unescape(_LONG_REFERENCE.sub(" ", plain))
+        if read == text:
+            return text
+        text = read
+    return text.replace("&", "& ")  # nested deeper than any honest text
 
 
-def _holds_markup(text: str) -> bool:
-    skeleton = _skeleton(text)
-    return "<" in skeleton or ">" in skeleton or "://" in skeleton
+def _southeast_asian(char: str) -> bool:
+    """Thai, Lao, Myanmar and Khmer mark word breaks with a zero width space."""
+    return ("\u0e00" <= char <= "\u0eff" or "က" <= char <= "႟"
+            or "ក" <= char <= "\u17ff")
 
 
-def _strip_markup(text: str) -> str:
-    text = _LONG_BLANK.sub(r"\1", text)
+def _keeps_invisible(char: str, before: str, after: str) -> bool:
+    """Whether a zero width character belongs to the writing around it. Beside
+    ASCII on both sides it could split an address, so there it goes."""
+    if not before or before.isspace():
+        return False
+    if char == _ZERO_WIDTH_SPACE:
+        return (bool(after) and not after.isspace()
+                and (_southeast_asian(before) or _southeast_asian(after)))
+    if not before.isascii() and unicodedata.category(before)[0] in "LMNS":
+        return True
+    return (bool(after) and not after.isascii()
+            and unicodedata.category(after)[0] in "LM")
+
+
+def _settle(text: str) -> str:
+    """Control and other unprintable characters as spaces, soft hyphens gone,
+    the zero width characters of ordinary writing kept."""
+    if text.isascii() and text.isprintable():
+        return text
+    out: list = []
+    for index, char in enumerate(text):
+        if char in "\n\t":
+            out.append(char)
+        elif char in _DELETED:
+            continue
+        elif char in _JOINERS or char == _ZERO_WIDTH_SPACE:
+            before = out[-1] if out else ""
+            if _keeps_invisible(char, before, text[index + 1:index + 2]):
+                out.append(char)
+            else:
+                out.append(" ")
+        elif (unicodedata.category(char) in _NOT_SPOKEN or char in _FILLERS
+              or ord(char) & 0xFFFE == 0xFFFE or "\ufdd0" <= char <= "\ufdef"):
+            out.append(" ")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _tag_or_words(match: "re.Match[str]") -> str:
+    found = match.group()
+    inner = found[1:-1]
+    name = inner.split(None, 1)[0].lower()
+    tag = (inner[0] in "/!?|" or "=" in inner or inner.endswith("/")
+           or _BARE_NAME.fullmatch(inner) is not None
+           or name in _SPEECH_TAGS or name.startswith("amazon:"))
+    return " " if tag else found  # "a<b and c>d" is words between two signs
+
+
+def _said(match: "re.Match[str]") -> str:
+    """The words for a sign that compares; any other is left to be dropped."""
+    text = match.string
+    start, end = match.start(), match.end()
+    sign_start, sign_end = match.span(1)
+    spaced = (start < sign_start and sign_end < end
+              and start > 0 and text[start - 1] not in "\r\n<>"
+              and end < len(text) and text[end] not in "\r\n<>")
+    if spaced or _BEFORE_A_NUMBER.match(text, sign_end):
+        return f" {_COMPARISON_WORDS[match.group(1)]} "
+    return match.group()
+
+
+def _own_strip_markup(text: str) -> str:
+    """``strip_markup`` without SkillKit: smaller rules, English words."""
+    text = _LONG_BLANK.sub(r"\1", text.translate(_WIDE_BRACKETS))
+    text = _QUOTED_VALUE.sub(
+        lambda m: m.group(1) + m.group(2).replace(">", " "), text)
     for _ in range(MAX_TAG_PASSES):
-        stripped = _TAG.sub(" ", _ATTRIBUTE_TAG.sub(" ", text))
+        # closed tags first, then what is left of one that never closed
+        stripped = _ATTRIBUTE_TAG.sub(" ", _BRACKETED.sub(_tag_or_words, text))
         if stripped == text:
             break
         text = stripped
+    text = _SIGN.sub(_said, text)
     return "".join(" " if c in "<>" or c in _BRACKET_LIKE else c for c in text)
 
 
-def _keeps_joiner(text: str, index: int) -> bool:
-    """Whether the zero width (non-)joiner at ``index`` belongs to a word: it
-    follows a letter, mark, digit or symbol that is not ASCII, so it cannot
-    split an address or a tag."""
-    before = text[index - 1] if index else ""
-    return (bool(before) and not before.isascii()
-            and unicodedata.category(before)[0] in "LMNS")
+def _strip_markup(text: str, lang: Optional[str]) -> str:
+    skeleton = _skeleton(text)
+    if "<" not in skeleton and ">" not in skeleton:
+        return text
+    if _kit_strip_markup is not None:
+        return _kit_strip_markup(text, lang=lang)
+    return _own_strip_markup(text)
 
 
-def _unprintable_to_space(text: str) -> str:
-    return "".join(
-        " " if (char not in "\n\t"
-                and unicodedata.category(char) in _NOT_SPOKEN
-                and not (char in _JOINERS and _keeps_joiner(text, index)))
-        else char
-        for index, char in enumerate(text))
+def _break_addresses(text: str) -> str:
+    """No ``://`` is left, however it is written."""
+    if "://" not in _skeleton(text):
+        return text
+    text = text.replace("://", " ")
+    if "://" in _skeleton(text):  # something hides between the marks
+        text = "".join(" " if _skeleton(c) in (":", "/") else c for c in text)
+    return text
 
 
-def clean(text: Any) -> str:
-    """``text`` as words, never markup and never an address.
+def _clean_once(text: str, lang: Optional[str]) -> str:
+    out = _unescape(_settle(text))[:MAX_ANSWER]
+    out = _settle(_strip_markup(_settle(out), lang))
+    return _break_addresses(_DOUBLED.sub(r"\1 ", out))[:MAX_ANSWER]
 
-    Returns "" for anything that is not text, or when nothing but markup was
-    there. A text with nothing to remove comes back as it was.
+
+def clean(text: Any, lang: Optional[str] = None) -> str:
+    """``text`` as words, never markup, phoneme syntax or an address.
+
+    ``lang`` is the language of the reply; a comparison sign is said in it when
+    SkillKit 0.41 or later is installed. Returns "" for anything that is not
+    text, or when nothing but markup was there. A text with nothing to remove
+    comes back as it was. Never raises.
     """
     if not isinstance(text, str):
         return ""
     if len(text) > MAX_ANSWER:
         LOG.warning(f"Reply cut from {len(text)} to {MAX_ANSWER} characters")
         text = text[:MAX_ANSWER]
-    folded = _folded(text)
-    plain = html.unescape(text) if "&" in text else text
-    if _holds_markup(folded) or _holds_markup(plain):
-        out = _strip_markup(folded).replace("://", " ")
-        if "://" in _skeleton(out):  # something hides between the marks
-            out = "".join(" " if c in ":/" else c for c in out)
-    else:
-        out = plain
-    out = _unprintable_to_space(out.replace("\r\n", "\n"))
+    out = _clean_once(text.replace("\r\n", "\n"), lang)
+    # removing one thing can bring two others together: until nothing changes
+    for _ in range(MAX_CLEAN_PASSES):
+        again = _clean_once(out, lang) if out != text else out
+        if again == out:
+            break
+        out = again
     if out != text and not out.strip():
         return ""
-    return out[:MAX_ANSWER]
+    return out
 
 
 def one_line(text: Any) -> str:
     """``text``, already clean, on one line for a voice."""
     return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+def _inspected(text: str) -> str:
+    """``text`` as it is looked at, never as it is sent."""
+    return _fold(_unescape(_fold(text)))
 
 
 def _open_length(text: str) -> int:
@@ -154,11 +302,22 @@ def _open_length(text: str) -> int:
     entity = _OPEN_ENTITY.search(tail)
     if entity:
         return len(tail) - entity.start()
-    seen = _folded(tail)
+    seen = _inspected(tail)
     start = seen.rfind("<")
     if start >= 0 and _OPEN_TAG.match(seen, start):
         return len(seen) - start
     return 0
+
+
+def _continues_entity(tail: str, piece: str) -> bool:
+    """Whether ``piece`` goes on with the entity that ``tail`` ends inside."""
+    entity = _OPEN_ENTITY.search(tail)
+    if not entity:
+        return False
+    started = tail[entity.start():]
+    if started.startswith("&#"):
+        return piece[0] in "0123456789abcdefABCDEFxX"
+    return _OPEN_ENTITY.match(started + piece) is not None
 
 
 def _join(held: str, piece: str) -> str:
@@ -167,12 +326,14 @@ def _join(held: str, piece: str) -> str:
     tail = held[-16:]
     if (held[-1].isspace() or piece[0].isspace()
             or (_ENTITY_START.search(tail) and _ENTITY_END.match(piece))
-            or _folded(tail).endswith(("<", "</"))):
+            or _continues_entity(tail, piece)
+            or _inspected(tail).endswith(("<", "</"))):
         return held + piece
     return f"{held} {piece}"
 
 
-def clean_stream(pieces: Iterable[Any]) -> Iterator[str]:
+def clean_stream(pieces: Iterable[Any],
+                 lang: Optional[str] = None) -> Iterator[str]:
     """The pieces of a streamed reply, cleaned, in order.
 
     A piece that ends inside a tag or an entity waits for the next one, so the
@@ -185,7 +346,7 @@ def clean_stream(pieces: Iterable[Any]) -> Iterator[str]:
 
     def release(text: str) -> str:
         nonlocal total
-        out = clean(text)[:MAX_ANSWER - total]
+        out = clean(text, lang)[:MAX_ANSWER - total]
         total += len(out)
         return out
 
