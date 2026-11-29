@@ -586,3 +586,75 @@ def test_many_addresses_cost_little(svc, captured):
     started = time.monotonic()
     _spoken(svc, captured)
     assert time.monotonic() - started < 20
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("Read www.a.com/b/c... now.", "Read ... now."),
+    ("Read www.a.com/..x now.", "Read now."),
+    ('Read "www.a.com/b?c=1.2)" now.', 'Read " )" now.'),
+    ("Read www.a.com: then stop.", "Read then stop."),
+    ("Read _www.a.b._www.c.org/d, then stop.", "Read _ , then stop."),
+])
+def test_where_an_address_ends(svc, captured, cleaner, answer, expected):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == expected
+
+
+# replies built so that a pattern is tried again from every character: each of
+# these took from ten seconds to half a minute
+SLOW_SHAPES = {
+    "punctuation after an address": "www.example.com/" + "." * 64_000 + "x",
+    "labels with no domain": "_www.a." * 9_000 + "!",
+    "blanks left by a quoted value": '<a x y="' + ">" * 64_000 + '"',
+}
+
+
+@pytest.mark.parametrize("answer", SLOW_SHAPES.values(), ids=SLOW_SHAPES.keys())
+def test_a_reply_built_to_be_slow_costs_little(cleaner, answer):
+    started = time.monotonic()
+    said = safety.clean(answer)
+    assert time.monotonic() - started < 5
+    # "_www.a" has no domain, so those words stay: only markup is looked for
+    assert "<" not in said and "[[" not in said
+
+
+# -- a tag whose name a stream cuts in two -------------------------------------
+
+@pytest.mark.parametrize("pieces", [
+    ["<spe", "ak></speak>"],
+    ["<spe", "ak", "></speak>"],
+    ["<speak></spe", "ak>"],
+    ["<br", "eak/>"],
+    ["<pros", "ody volume='silent'></prosody>"],
+    ["<amazon:", "effect name='whispered'></amazon:effect>"],
+    ["<custom-ta", "g></custom-tag>"],
+    ["&lt;au", "dio src='x'/&gt;"],
+])
+def test_a_tag_cut_inside_its_name_is_still_only_markup(svc, captured, cleaner,
+                                                        pieces):
+    persona = _answers(svc, pieces, fallback="Nothing to say.")
+    assert [m.data["utterance"] for m in _spoken(svc, captured)] == ["Nothing to say."]
+    assert _oob(svc, captured) == "Nothing to say."
+    messages = [AgentMessage(MessageRole.USER, "hello")]
+    assert persona.chat(messages, Session("cut")) == "Nothing to say."
+
+
+@pytest.mark.parametrize("pieces, joined", [
+    (["<a href=", "x>"], "<a href= x>"),
+    (["<audio", 'src="y"/>'], '<audio src="y"/>'),
+    (["<Bob", "and"], "<Bob and"),
+    (["<Bob", "and Alice"], "<Bob and Alice"),
+    (["x <y", "is small."], "x <y is small."),
+    (["<spe", "ak></speak>"], "<speak></speak>"),
+])
+def test_only_a_name_that_goes_on_is_joined(pieces, joined):
+    held = ""
+    for piece in pieces:
+        held = safety._join(held, piece)
+    assert held == joined
+
+
+def test_words_after_an_unfinished_name_stay_apart(svc, captured, cleaner):
+    _answers(svc, ["Ask <Bob", "and Alice."])
+    said = _said(svc, captured)
+    assert "Bob and Alice." in said, said

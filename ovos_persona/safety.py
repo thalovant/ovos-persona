@@ -76,8 +76,10 @@ _ATTRIBUTE_TAG = re.compile(
     r"(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']*))*\s*/?>?"
 )
 # a comparison sign with the blanks around it: not part of an arrow or of a run
-# of signs
-_SIGN = re.compile(r"[ \t]*(?<![<>=!-])([<>]=?)(?![<>=]|-(?!\d))[ \t]*")
+# of signs. The blanks before it are only taken from where they start: tried from
+# every blank of a long run, this would cost the square of its length
+_SIGN = re.compile(
+    r"(?:(?<![ \t])[ \t]+)?(?<![<>=!-])([<>]=?)(?![<>=]|-(?!\d))[ \t]*")
 # a number after the sign, with at most four marks in between: its own sign, an
 # "about", a currency, a quote, a bracket or a markdown mark
 _BEFORE_A_NUMBER = re.compile(
@@ -103,15 +105,21 @@ _DOUBLED = re.compile(
 # an ampersand, plain, wide or small, before what could name an entity
 _AMPERSAND = re.compile(
     r"([&\uff06\ufe60])(?=[#\uff03\ufe5fA-Za-z\uff21-\uff3a\uff41-\uff5a])")
-# a "www." address: a host, a domain, and what hangs on them up to a blank or the
-# punctuation that ends a sentence. Writing that runs on after the domain stays.
+# a "www." address is a host with a domain, and what hangs on them up to a blank
+# or the punctuation that ends a sentence. A label of the host:
 _LABEL = (r"[^\s./\\,;:!?()\[\]{}<>\"'\u00ab\u00bb\u2018\u2019\u201c\u201d"
           r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff08\uff09\u3010\u3011\u300c-\u300f]")
+# the whole run of labels. Nothing follows it in the pattern that could send it
+# back over the run, which would cost the square of its length
 _WWW = re.compile(
-    r"(?<![a-z0-9])www[0-9]{0,3}\.(?:" + _LABEL + r"+\.)+"
-    r"(?:[a-z0-9-]{2,}|(?![\x00-\x7f])" + _LABEL + r"+)"
-    r"(?:[:/?#]\S*?(?=[.,;:!?)\]'\"]*(?:\s|\Z)))?",
+    r"(?<![a-z0-9])www[0-9]{0,3}\." + _LABEL + r"+(?:\." + _LABEL + r"+)*",
     re.IGNORECASE)
+# how the label that is a domain begins; writing that runs on after it stays
+_DOMAIN = re.compile(r"[a-z0-9-]{2,}|(?![\x00-\x7f])" + _LABEL + r"+",
+                     re.IGNORECASE)
+# what hangs on the domain: to the last character of the word that does not end a
+# sentence
+_PATH = re.compile(r"[:/?#](?:\S*[^\s.,;:!?)\]'\"])?")
 # long runs of blanks make the expressions above slow
 _LONG_BLANK = re.compile(r"(\s{16})\s+")
 
@@ -134,6 +142,12 @@ _ENTITY_NAMES = ("amp", "lt", "gt", "quot", "apos", "nbsp", "AMP", "LT", "GT",
 _ENTITY_PREFIXES = sorted({name[:length] for name in _ENTITY_NAMES
                            for length in range(1, len(name) + 1)},
                           key=len, reverse=True)
+# the name of a tag that a piece of a stream ends in: "<spe", "</pro"
+_OPEN_NAME = re.compile(r"<[/!?]?([A-Za-z][\w:.-]*)\Z")
+# a next piece that goes on with such a name and closes the tag there, or begins
+# its attributes
+_NAME_COMPLETED = re.compile(r"[\w:.-]*(?:\s*/?>|\s+[\w:.-]+\s*=)")
+_NAME_ONLY = re.compile(r"[\w:.-]+")
 # an entity cut at the end of a piece
 _OPEN_ENTITY = re.compile(
     r"&(?:#(?:[xX][0-9A-Fa-f]{0,7}|[0-9]{0,7})|%s)?\Z" % "|".join(_ENTITY_PREFIXES))
@@ -286,6 +300,40 @@ def _strip_markup(text: str, lang: Optional[str]) -> str:
     return _own_strip_markup(text)
 
 
+def _domain_end(host: "re.Match[str]") -> Optional[int]:
+    """Where the domain of the run of labels ``host`` ends: in its last label
+    that is one, after "www" and a first label. None when there is none."""
+    labels = host.group().split(".")
+    end = host.end()
+    for label in reversed(labels[2:]):
+        domain = _DOMAIN.match(host.string, end - len(label), end)
+        if domain:
+            return domain.end()
+        end -= len(label) + 1
+    return None
+
+
+def _without_www(text: str) -> str:
+    """``text`` with a blank in place of each ``www.`` address."""
+    kept: list = []
+    done = seek = 0
+    while True:
+        host = _WWW.search(text, seek)
+        if host is None:
+            break
+        seek = host.end()
+        end = _domain_end(host)
+        if end is None:
+            continue
+        path = _PATH.match(text, end)
+        if path:
+            end = path.end()
+        kept += (text[done:host.start()], " ")
+        done = seek = end
+    kept.append(text[done:])
+    return "".join(kept)
+
+
 def _drop_www(text: str) -> str:
     """No ``www.`` address is left, also one in wide letters or under marks."""
     if "www" not in _skeleton(text).lower():
@@ -293,10 +341,12 @@ def _drop_www(text: str) -> str:
 
     def one(match: "re.Match[str]") -> str:
         word = match.group()
-        if _WWW.search(word):
-            return _WWW.sub(" ", word)
+        dropped = _without_www(word)
+        if dropped != word:
+            return dropped
         seen = _skeleton(word)
-        return _WWW.sub(" ", seen) if _WWW.search(seen) else word
+        dropped = _without_www(seen)
+        return dropped if dropped != seen else word
 
     return re.sub(r"\S+", one, text)
 
@@ -403,12 +453,29 @@ def _continues_entity(tail: str, piece: str) -> bool:
     return False
 
 
+def _continues_name(tail: str, piece: str) -> bool:
+    """Whether ``piece`` goes on with the tag name that ``tail`` ends in: it ends
+    the tag or begins its attributes there, or it is name characters only and
+    spells on towards a speech tag ("<spe", "ak"). A word after "<Bob" is
+    neither, and stays a word of its own."""
+    name = _OPEN_NAME.search(_inspected(tail))
+    if not name:
+        return False
+    if _NAME_COMPLETED.match(piece):
+        return True
+    if not _NAME_ONLY.fullmatch(piece):
+        return False
+    spelled = (name.group(1) + piece).lower()
+    return any(tag.startswith(spelled) for tag in _SPEECH_TAGS)
+
+
 def _join(held: str, piece: str) -> str:
     if not held:
         return piece
     tail = held[-48:]  # an entity may itself be spelled with entities
     if (held[-1].isspace() or piece[0].isspace()
             or _continues_entity(tail, piece)
+            or _continues_name(tail, piece)
             or _inspected(tail).endswith(("<", "</"))):
         return held + piece
     return f"{held} {piece}"
