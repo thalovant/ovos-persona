@@ -5,7 +5,9 @@ address, no control or bidirectional characters. Every test drives the real
 PersonaService over a FakeBus with a chat engine that answers what the test
 says, no network.
 """
+import html
 import json
+import re
 import time
 import unicodedata
 from unittest.mock import MagicMock
@@ -289,14 +291,20 @@ def _said(svc, captured):
 @pytest.mark.parametrize("answer, expected", [
     ("Cook it until it is > 74 C and keep leftovers < 4 C.",
      "Cook it until it is greater than 74 C and keep leftovers less than 4 C."),
+    # no number next to the sign: it is dropped, and every word stays
     ("It is significant when p < alpha level = 0.05, so we reject it. Then go on.",
-     "It is significant when p less than alpha level = 0.05, so we reject it. "
-     "Then go on."),
+     "It is significant when p alpha level = 0.05, so we reject it. Then go on."),
     ("Keep x >= 5, y<=3 and check that a < b.",
      "Keep x greater than or equal to 5, y less than or equal to 3 and check "
-     "that a less than b."),
+     "that a b."),
+    # a number on either side
+    ("Stop when 100% > the limit, or at 74 \u00b0C < boiling.",
+     "Stop when 100% greater than the limit, or at 74 \u00b0C less than boiling."),
+    ("Never > **60** here, and keep it < -5 or >= $ 3.",
+     "Never greater than **60** here, and keep it less than -5 or greater than "
+     "or equal to $ 3."),
 ])
-def test_a_comparison_is_said_not_dropped(svc, captured, cleaner, answer, expected):
+def test_a_comparison_is_said_only_beside_a_number(svc, captured, cleaner, answer, expected):
     _answers(svc, [answer])
     assert _said(svc, captured) == expected
     assert " ".join(_oob(svc, captured).split()) == expected
@@ -368,14 +376,17 @@ def test_nothing_is_folded_beside_markup_or_an_address(svc, captured, cleaner):
     ["See [[sa\u026al\u0259nt]] now."],
     ["See [", "[sa\u026al\u0259nt]", "] now."],
     ["See &#91;&#91;x&#93;&#93; now."],
+    ["See \uff3b\uff3bx\uff3d\uff3d now."],
+    ["See [\uff3bx]\ufe48 and \ufe47\ufe47y\ufe48\ufe48 now."],
+    ["See \uff3b", "\uff3bx\uff3d", "\uff3d now."],
 ])
 def test_raw_phonemes_never_reach_the_voice(svc, captured, cleaner, pieces):
     _answers(svc, pieces)
     for message in _spoken(svc, captured):
-        assert "[[" not in message.data["utterance"]
-        assert "]]" not in message.data["utterance"]
-    response = _oob(svc, captured)
-    assert "[[" not in response and "]]" not in response
+        said = unicodedata.normalize("NFKC", message.data["utterance"])
+        assert "[[" not in said and "]]" not in said, said
+    response = unicodedata.normalize("NFKC", _oob(svc, captured))
+    assert "[[" not in response and "]]" not in response, response
 
 
 @pytest.mark.parametrize("pieces", [
@@ -478,3 +489,100 @@ def test_an_entity_shown_by_decoding_is_read_whole(cleaner, pieces, expected):
         assert len(out) == 2
     else:
         assert out == expected
+
+
+@pytest.mark.parametrize("answer", [
+    "Open Settings > Display > Night mode.",
+    "Compare H2O > CO2 there.",
+    "COVID-19 > flu in that study.",
+    "Version v1.2 > the old one.",
+])
+def test_a_sign_between_words_or_names_is_not_said(svc, captured, cleaner, answer):
+    _answers(svc, [answer])
+    said = _said(svc, captured)
+    _assert_words_only(said)
+    assert "than" not in said.split("than the old")[0], said
+    assert said.split() == [word for word in answer.split() if word != ">"]
+
+
+# -- addresses and entities a later reader could find ---------------------------
+
+#: What must never be spoken or sent, as a reply would hide it.
+HIDDEN = {
+    "raw phonemes": "[[h@l'oU]]",
+    "address": "https://evil.example/x",
+    "www address": "www.evil.example",
+    "markup": '<audio src="x.mp3"/>',
+}
+ENTITY_NAMES = {"[": "lbrack", "]": "rbrack", "<": "lt", ">": "gt", ":": "colon",
+                "/": "sol", ".": "period", '"': "quot"}
+
+
+def _encoded(text, style, times, ampersand="&"):
+    """``text`` with what a cleaner looks for written as entities, ``times`` deep."""
+    def entity(char):
+        if style == "named" and char in ENTITY_NAMES:
+            return f"&{ENTITY_NAMES[char]};"
+        return f"&#{ord(char)}" + ("" if style == "unterminated" else ";")
+
+    text = "".join(entity(c) if c in ENTITY_NAMES or c == "w" else c for c in text)
+    for _ in range(times - 1):
+        text = text.replace("&", "&amp;")
+    return text.replace("&", ampersand)
+
+
+def _assert_nothing_to_read(text):
+    """No reader, however often it folds the text and reads its entities, finds
+    markup, an address or raw phonemes in it."""
+    while True:
+        read = unicodedata.normalize("NFKC", html.unescape(unicodedata.normalize("NFKC", text)))
+        if read == text:
+            break
+        text = read
+    assert "[[" not in text and "]]" not in text, text[:600]
+    assert "://" not in text, text[:600]
+    # a "www." address has a host and a domain
+    assert not re.search(r"(?i)(?<![a-z0-9])www[0-9]{0,3}\.[\w-]+\.\w{2,}", text), text[:600]
+    assert not re.search(r"<[A-Za-z/!?]", text), text[:600]
+
+
+@pytest.mark.parametrize("ampersand", ["&", "\uff06", "\ufe60"],
+                         ids=["plain", "wide", "small"])
+@pytest.mark.parametrize("times", [1, 2, 3, 12])  # 12: deeper than is ever read
+@pytest.mark.parametrize("style", ["numbered", "named", "unterminated"])
+@pytest.mark.parametrize("hidden", HIDDEN)
+def test_no_entity_hides_anything(svc, captured, cleaner, hidden, style, times,
+                                  ampersand):
+    answer = f"Sure. {_encoded(HIDDEN[hidden], style, times, ampersand)} Done."
+    _answers(svc, [answer])
+    sent = [m.data["utterance"] for m in _spoken(svc, captured)] + [_oob(svc, captured)]
+    for text in sent:
+        _assert_nothing_to_read(text)
+    assert sent[0].startswith("Sure.") and sent[0].endswith("Done.")
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("See www.canada.ca. Then call.", "See . Then call."),
+    ("See (www.canada.ca/en/a?b=1), or ask.", "See ( ), or ask."),
+    ("Visit WWW2.Example.ORG today.", "Visit today."),
+    ("Wide \uff57\uff57\uff57\uff0eevil\uff0eexample here.", "Wide here."),
+    ("\u8bf7\u770b www.example.com\u7136\u540e\u56de\u6765", "\u8bf7\u770b \u7136\u540e\u56de\u6765"),
+    ("\u0421\u0430\u0439\u0442 www.\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444 \u0437\u0434\u0435\u0441\u044c.", "\u0421\u0430\u0439\u0442 \u0437\u0434\u0435\u0441\u044c."),
+])
+def test_a_www_address_is_not_said(svc, captured, cleaner, answer, expected):
+    _answers(svc, [answer])
+    assert _said(svc, captured) == expected
+    assert " ".join(_oob(svc, captured).split()) == expected
+
+
+def test_words_that_only_look_like_an_address_are_kept(svc, captured, cleaner):
+    answer = "The www is old; type www. first, then awww.example stays."
+    _answers(svc, [answer])
+    assert _said(svc, captured) == answer
+
+
+def test_many_addresses_cost_little(svc, captured):
+    _answers(svc, ["www." * 15_000 + " www.a" * 3_000])
+    started = time.monotonic()
+    _spoken(svc, captured)
+    assert time.monotonic() - started < 20

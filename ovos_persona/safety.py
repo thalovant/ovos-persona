@@ -4,16 +4,17 @@ Voice clients read markup inside a spoken utterance as SSML, so a reply that
 holds ``<prosody volume="silent">``, a long ``<break/>`` or an ``<audio>``
 address would change how, or whether, the answer is heard. Everything a handler
 returns goes through here before it is spoken or sent on the bus: tags go, no
-angle bracket and no ``[[`` is left, no address survives, and control and
-bidirectional characters become spaces. A ``<`` or ``>`` that compares two
-things is said in words.
+angle bracket and no ``[[`` is left, no ``://`` or ``www.`` address survives,
+control and bidirectional characters become spaces, and no HTML entity is left
+for a later reader to find any of these in. A ``<`` or ``>`` that stands next to
+a number is said in words; any other is dropped.
 
 Taking the markup out is the job of ``thalovant_skillkit.safety.strip_markup``
-when SkillKit 0.41 or later is installed (a Thalovant runtime ships it): it
-says a comparison in the words of the reply's language. This package does not
-depend on SkillKit. Without it a smaller rule set here does the same job and
-says comparisons in English, and only the clearest ones: before a number, or
-spaced between two words.
+when SkillKit 0.41 or later is installed: it says a comparison that stands next
+to a number in the words of the reply's language. This package does not
+depend on SkillKit. Without it, or with an older one, a smaller rule set here
+does the same job and says comparisons in English, only the clearest ones: before
+a number, or after a number (alone, or with ``%`` or a degree sign).
 
 What is not markup is not rewritten: no compatibility folding, line breaks are
 kept (a caller that speaks the text joins the lines), soft hyphens are deleted
@@ -77,7 +78,17 @@ _ATTRIBUTE_TAG = re.compile(
 # a comparison sign with the blanks around it: not part of an arrow or of a run
 # of signs
 _SIGN = re.compile(r"[ \t]*(?<![<>=!-])([<>]=?)(?![<>=]|-(?!\d))[ \t]*")
-_BEFORE_A_NUMBER = re.compile(r"[ \t]?[-+$€£¥]?[ \t]?\.?\d")
+# a number after the sign, with at most four marks in between: its own sign, an
+# "about", a currency, a quote, a bracket or a markdown mark
+_BEFORE_A_NUMBER = re.compile(
+    r"[ \t]?(?:(?:US\$|[-+\u00b1\u2212~\u2248$€£¥*_\"'(])[ \t]?){0,4}\.?\d")
+# a number that ends where the sign begins: alone, or with "%" or a degree sign.
+# Digits inside a name ("H2O", "v1.2", "COVID-19") are not one
+_AFTER_A_NUMBER = re.compile(
+    r"(?<![\w.,-])[-+\u2212]?\d{1,15}(?:[.,]\d{1,15}){0,6}"
+    r"[ \t]?(?:%|\u00b0[CF]?)?\)?\Z")
+# how far back a number before a sign is looked for
+_NUMBER_REACH = 40
 _COMPARISON_WORDS = {"<": "less than", ">": "greater than",
                      "<=": "less than or equal to",
                      ">=": "greater than or equal to"}
@@ -85,8 +96,22 @@ _COMPARISON_WORDS = {"<": "less than", ">": "greater than",
 _WIDE_BRACKETS = str.maketrans("＜＞﹤﹥", "<><>")
 # not brackets, but they become one when decomposed and stripped of accents
 _BRACKET_LIKE = frozenset("≮≯")
-# raw phonemes to phoonnx and eSpeak
-_DOUBLED = re.compile(r"([\[\]])(?=\1)")
+# the first of two brackets, also wide ones, which fold into them: "[[" and "]]"
+# are raw phonemes to phoonnx and eSpeak
+_DOUBLED = re.compile(
+    r"[\[\uff3b\ufe47](?=[\[\uff3b\ufe47])|[\]\uff3d\ufe48](?=[\]\uff3d\ufe48])")
+# an ampersand, plain, wide or small, before what could name an entity
+_AMPERSAND = re.compile(
+    r"([&\uff06\ufe60])(?=[#\uff03\ufe5fA-Za-z\uff21-\uff3a\uff41-\uff5a])")
+# a "www." address: a host, a domain, and what hangs on them up to a blank or the
+# punctuation that ends a sentence. Writing that runs on after the domain stays.
+_LABEL = (r"[^\s./\\,;:!?()\[\]{}<>\"'\u00ab\u00bb\u2018\u2019\u201c\u201d"
+          r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff08\uff09\u3010\u3011\u300c-\u300f]")
+_WWW = re.compile(
+    r"(?<![a-z0-9])www[0-9]{0,3}\.(?:" + _LABEL + r"+\.)+"
+    r"(?:[a-z0-9-]{2,}|(?![\x00-\x7f])" + _LABEL + r"+)"
+    r"(?:[:/?#]\S*?(?=[.,;:!?)\]'\"]*(?:\s|\Z)))?",
+    re.IGNORECASE)
 # long runs of blanks make the expressions above slow
 _LONG_BLANK = re.compile(r"(\s{16})\s+")
 
@@ -151,9 +176,21 @@ def _unescape(text: str) -> str:
         plain = _REFERENCE.sub(_plain_reference, text)
         read = html.unescape(_LONG_REFERENCE.sub(" ", plain))
         if read == text:
-            return text
+            return _break_wide_references(text)
         text = read
     return text.replace("&", "& ")  # nested deeper than any honest text
+
+
+def _break_wide_references(text: str) -> str:
+    """A reference written with a wide or small ampersand and no ``;`` is only
+    read by whoever folds the text first: those ampersands are set apart."""
+    if "\uff06" not in text and "\ufe60" not in text and "&" not in text:
+        return text
+    folded = _fold(text)
+    # (the long reference first: `html.unescape` raises on one)
+    if not _LONG_REFERENCE.search(folded) and html.unescape(folded) == folded:
+        return text
+    return _AMPERSAND.sub(r"\1 ", text)
 
 
 def _southeast_asian(char: str) -> bool:
@@ -212,14 +249,15 @@ def _tag_or_words(match: "re.Match[str]") -> str:
 
 
 def _said(match: "re.Match[str]") -> str:
-    """The words for a sign that compares; any other is left to be dropped."""
+    """The words for a sign with a number next to it; any other is left to be
+    dropped. Nothing is guessed from the words around it."""
     text = match.string
     start, end = match.start(), match.end()
-    sign_start, sign_end = match.span(1)
-    spaced = (start < sign_start and sign_end < end
-              and start > 0 and text[start - 1] not in "\r\n<>"
-              and end < len(text) and text[end] not in "\r\n<>")
-    if spaced or _BEFORE_A_NUMBER.match(text, sign_end):
+    sign_end = match.end(1)
+    after_a_number = (
+        end < len(text) and text[end] not in "\r\n<>.,;:!?)"
+        and _AFTER_A_NUMBER.search(text, max(0, start - _NUMBER_REACH), start))
+    if after_a_number or _BEFORE_A_NUMBER.match(text, sign_end):
         return f" {_COMPARISON_WORDS[match.group(1)]} "
     return match.group()
 
@@ -248,8 +286,24 @@ def _strip_markup(text: str, lang: Optional[str]) -> str:
     return _own_strip_markup(text)
 
 
+def _drop_www(text: str) -> str:
+    """No ``www.`` address is left, also one in wide letters or under marks."""
+    if "www" not in _skeleton(text).lower():
+        return text
+
+    def one(match: "re.Match[str]") -> str:
+        word = match.group()
+        if _WWW.search(word):
+            return _WWW.sub(" ", word)
+        seen = _skeleton(word)
+        return _WWW.sub(" ", seen) if _WWW.search(seen) else word
+
+    return re.sub(r"\S+", one, text)
+
+
 def _break_addresses(text: str) -> str:
-    """No ``://`` is left, however it is written."""
+    """No ``://`` and no ``www.`` address is left, however it is written."""
+    text = _drop_www(text)
     if "://" not in _skeleton(text):
         return text
     text = text.replace("://", " ")
@@ -261,7 +315,7 @@ def _break_addresses(text: str) -> str:
 def _clean_once(text: str, lang: Optional[str]) -> str:
     out = _unescape(_settle(text))[:MAX_ANSWER]
     out = _settle(_strip_markup(_settle(out), lang))
-    return _break_addresses(_DOUBLED.sub(r"\1 ", out))[:MAX_ANSWER]
+    return _break_addresses(_DOUBLED.sub(r"\g<0> ", out))[:MAX_ANSWER]
 
 
 def clean(text: Any, lang: Optional[str] = None) -> str:
