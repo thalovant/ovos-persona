@@ -310,7 +310,7 @@ def test_signs_that_join_names_do_not_take_words_with_them(svc, captured, cleane
 
 
 def test_an_arrow_is_not_a_comparison(svc, captured, cleaner):
-    _answers(svc, ["Open Settings -> Network => Wi-Fi."])
+    _answers(svc, ["Open Settings -> Network -> Wi-Fi."])
     assert "than" not in _said(svc, captured)
 
 
