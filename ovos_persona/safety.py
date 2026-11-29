@@ -147,7 +147,8 @@ _OPEN_NAME = re.compile(r"<[/!?]?([A-Za-z][\w:.-]*)\Z")
 # a next piece that goes on with such a name and closes the tag there, or begins
 # its attributes
 _NAME_COMPLETED = re.compile(r"[\w:.-]*(?:\s*/?>|\s+[\w:.-]+\s*=)")
-_NAME_ONLY = re.compile(r"[\w:.-]+")
+# name characters only, perhaps with the start of an entity that a later piece ends
+_NAME_ONLY = re.compile(r"([\w:.-]+)(?:&[#A-Za-z0-9]{0,8})?")
 # an entity cut at the end of a piece
 _OPEN_ENTITY = re.compile(
     r"&(?:#(?:[xX][0-9A-Fa-f]{0,7}|[0-9]{0,7})|%s)?\Z" % "|".join(_ENTITY_PREFIXES))
@@ -457,15 +458,18 @@ def _continues_name(tail: str, piece: str) -> bool:
     """Whether ``piece`` goes on with the tag name that ``tail`` ends in: it ends
     the tag or begins its attributes there, or it is name characters only and
     spells on towards a speech tag ("<spe", "ak"). A word after "<Bob" is
-    neither, and stays a word of its own."""
+    neither, and stays a word of its own. Both are read as they will be, so
+    "ak&gt;" ends a tag as "ak>" does."""
     name = _OPEN_NAME.search(_inspected(tail))
     if not name:
         return False
-    if _NAME_COMPLETED.match(piece):
+    seen = _inspected(piece)
+    if _NAME_COMPLETED.match(seen):
         return True
-    if not _NAME_ONLY.fullmatch(piece):
+    more = _NAME_ONLY.fullmatch(seen)
+    if not more:
         return False
-    spelled = (name.group(1) + piece).lower()
+    spelled = (name.group(1) + more.group(1)).lower()
     return any(tag.startswith(spelled) for tag in _SPEECH_TAGS)
 
 

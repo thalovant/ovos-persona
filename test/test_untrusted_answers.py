@@ -629,6 +629,14 @@ def test_a_reply_built_to_be_slow_costs_little(cleaner, answer):
     ["<amazon:", "effect name='whispered'></amazon:effect>"],
     ["<custom-ta", "g></custom-tag>"],
     ["&lt;au", "dio src='x'/&gt;"],
+    # the next piece closes the tag with an entity, or a wide bracket
+    ["&lt;spe", "ak&gt;&lt;/speak&gt;"],
+    ["<spe", "ak&gt;</speak>"],
+    ["<spe", "&#97;k></speak>"],
+    ["<spe", "ak&amp;gt;</speak>"],
+    ["&lt;spe", "ak&g", "t;&lt;/speak&gt;"],
+    ["<spe", "ak&", "gt;</speak>"],
+    ["\uff1cspe", "ak\uff1e\uff1c/speak\uff1e"],
 ])
 def test_a_tag_cut_inside_its_name_is_still_only_markup(svc, captured, cleaner,
                                                         pieces):
@@ -644,6 +652,8 @@ def test_a_tag_cut_inside_its_name_is_still_only_markup(svc, captured, cleaner,
     (["<audio", 'src="y"/>'], '<audio src="y"/>'),
     (["<Bob", "and"], "<Bob and"),
     (["<Bob", "and Alice"], "<Bob and Alice"),
+    (["<Bob", "and&nbsp;Alice"], "<Bob and&nbsp;Alice"),
+    (["<Bob", "&amp; Alice"], "<Bob &amp; Alice"),
     (["x <y", "is small."], "x <y is small."),
     (["<spe", "ak></speak>"], "<speak></speak>"),
 ])
